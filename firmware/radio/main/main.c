@@ -71,6 +71,18 @@
 #define MAX_CLOSED_US                  (10 * 1000 * 1000)
 
 //
+// Timed messages come from a sender that makes Morse by itself, not from an
+// operator's paddle.  The link delivers messages unevenly, so each is held for
+// a moment, then keyed at the spacing it was sent with.  HOLD_US has to be
+// longer than the link's delays vary.
+//
+#define MODE_TIMED                     (100)               // In the packet's mode.  A paddle's modes are 0 to 3
+#define HOLD_US                        (100 * 1000)
+#define MAX_TIMED_CLOSED_US            (2 * 1000 * 1000)   // The longest element is far shorter than this
+#define NEW_START_US                   (1000 * 1000)       // After a pause this long, work out the timing afresh
+#define MAX_WAITING                    (64)                // Timed messages waiting for their moment
+
+//
 // Logging macros - in LOW_POWER_MODE, verbose logs are completely disabled
 //
 #ifdef LOW_POWER_MODE
@@ -117,8 +129,8 @@ static const char *TAG = "CW_RADIO";
 typedef struct __attribute__((packed))
 {
     uint8_t paddle_type;     // 0=dit, 1=dah
-    uint8_t event_type;      // 0=press, 1=release
-    uint8_t mode;            // Current paddle mode
+    uint8_t event_type;      // 0=press, 1=release, 2=stop (timed messages only)
+    uint8_t mode;            // Current paddle mode, or MODE_TIMED
     uint16_t duration_ms;    // Press duration (0-65535ms), only meaningful for RELEASE
     uint64_t timestamp;      // Relative timing for precise reconstruction
 } ble_morse_packet_t;
@@ -138,13 +150,36 @@ typedef enum
 typedef enum
 {
     EVENT_PRESS = 0,
-    EVENT_RELEASE = 1
+    EVENT_RELEASE = 1,
+    EVENT_STOP = 2           // Drop what is waiting and open the key lines
 } event_type_t;
+
+//
+// A timed message waiting for its moment
+//
+typedef struct
+{
+    int64_t due;             // When to act on it, in microseconds
+    uint8_t paddle_type;
+    uint8_t event_type;
+} timed_event_t;
 
 //
 // Opens the key lines if they have been closed for too long
 //
 static esp_timer_handle_t closed_timer = NULL;
+
+//
+// Timed messages, oldest first, and the timer that acts on them.  Protected by
+// timed_spinlock, as they arrive in one task and are keyed in another.
+//
+static timed_event_t timed_events[MAX_WAITING];
+static size_t timed_first = 0;
+static size_t timed_count = 0;
+static int64_t timed_offset = 0;    // From the sender's clock to when to key, in microseconds
+static int64_t timed_last_due = 0;  // Of the newest message; 0 if there has been none
+static esp_timer_handle_t timed_timer = NULL;
+static portMUX_TYPE timed_spinlock = portMUX_INITIALIZER_UNLOCKED;
 
 //
 // NimBLE connection handle
@@ -194,9 +229,13 @@ static uint64_t last_key_end_time = 0;
 // INTERNAL PROTOTYPES
 // =============================================
 
-static void closeLine(uint8_t paddle_type);
+static void closeLine(uint8_t paddle_type, uint64_t max_closed_us);
 static void openLines(void);
 static void closedTooLong(void *arg);
+static void addTimed(const ble_morse_packet_t *packet);
+static void dropTimed(void);
+static void waitForTimed(void);
+static void keyTimed(void *arg);
 static void startAdvertising(void);
 
 // =============================================
@@ -209,10 +248,11 @@ static void startAdvertising(void);
 ///          how long they can stay closed.
 ///
 /// @param[in] paddle_type - PADDLE_DIT or PADDLE_DAH
+/// @param[in] max_closed_us - the limit, in microseconds
 ///
 /// @returns none
 ///
-static void closeLine(uint8_t paddle_type)
+static void closeLine(uint8_t paddle_type, uint64_t max_closed_us)
 {
     esp_err_t       ret = ESP_OK;
 
@@ -232,7 +272,7 @@ static void closeLine(uint8_t paddle_type)
     // It is started after closing the line, so that a line can never be
     // closed without it.
     //
-    ret = esp_timer_start_once(closed_timer, MAX_CLOSED_US);
+    ret = esp_timer_start_once(closed_timer, max_closed_us);
     if (
            (ret != ESP_OK) &&
            (ret != ESP_ERR_INVALID_STATE)
@@ -275,6 +315,172 @@ static void closedTooLong(void *arg)
     ESP_LOGW(TAG, "Key lines opened: closed for too long");
 }
 
+// =============================================
+// TIMED MESSAGES
+// =============================================
+
+///
+/// @fn: addTimed
+/// @details Works out when to act on a timed message, and adds it to those
+///          waiting.  The first after a pause is held for HOLD_US, and sets the
+///          timing for those that follow.
+///
+/// @param[in] packet - the message
+///
+/// @returns none
+///
+static void addTimed(const ble_morse_packet_t *packet)
+{
+    int64_t     now = esp_timer_get_time();
+    int64_t     sent = (int64_t)packet->timestamp * 1000;
+    int64_t     due = 0;
+    bool        full = false;
+
+    portENTER_CRITICAL(&timed_spinlock);
+    due = sent + timed_offset;
+    if (
+           (timed_last_due == 0) ||
+           (now - timed_last_due > NEW_START_US) ||
+           (due < timed_last_due) ||
+           (due - now > NEW_START_US)
+       )
+    {
+        //
+        // The first, or one that doesn't follow on from the last: the
+        // sender's clock may have started again.
+        //
+        due = now + HOLD_US;
+        if (due < timed_last_due)
+        {
+            due = timed_last_due;
+        }
+        timed_offset = due - sent;
+    }
+    else if (due < now)
+    {
+        //
+        // It came too late to be on time.  Those that follow move by as much,
+        // so that one gap is stretched and no element is cut short.
+        //
+        due = now;
+        timed_offset = due - sent;
+    }
+
+    full = (timed_count >= MAX_WAITING);
+    if (!full)
+    {
+        timed_event_t *event = &timed_events[(timed_first + timed_count) % MAX_WAITING];
+
+        event->due = due;
+        event->paddle_type = packet->paddle_type;
+        event->event_type = packet->event_type;
+        ++timed_count;
+        timed_last_due = due;
+    }
+    portEXIT_CRITICAL(&timed_spinlock);
+
+    if (full)
+    {
+        // Losing one message could lose a release, so give them all up
+        dropTimed();
+        openLines();
+    }
+    else
+    {
+        waitForTimed();
+    }
+}
+
+///
+/// @fn: dropTimed
+/// @details Forgets the timed messages that are waiting.  Call openLines()
+///          after it, not before, or one of them could still close a line.
+///
+/// @param[in] none
+///
+/// @returns none
+///
+static void dropTimed(void)
+{
+    portENTER_CRITICAL(&timed_spinlock);
+    timed_count = 0;
+    timed_last_due = 0;
+    portEXIT_CRITICAL(&timed_spinlock);
+}
+
+///
+/// @fn: waitForTimed
+/// @details Sets the timer for the oldest timed message that is waiting.
+///
+/// @param[in] none
+///
+/// @returns none
+///
+static void waitForTimed(void)
+{
+    int64_t     wait = 0;
+    bool        waiting = false;
+
+    portENTER_CRITICAL(&timed_spinlock);
+    waiting = (timed_count > 0);
+    if (waiting)
+    {
+        wait = timed_events[timed_first].due - esp_timer_get_time();
+    }
+    portEXIT_CRITICAL(&timed_spinlock);
+
+    if (waiting)
+    {
+        // If keyTimed() runs between these two, it has set the timer itself
+        (void)esp_timer_stop(timed_timer);
+        (void)esp_timer_start_once(timed_timer, (wait > 0) ? (uint64_t)wait : 0);
+    }
+}
+
+///
+/// @fn: keyTimed
+/// @details Timer callback: acts on the timed messages whose moment has come.
+///
+/// @param[in] arg - timer callback argument (unused)
+///
+/// @returns none
+///
+static void keyTimed(void *arg)
+{
+    timed_event_t   event;
+    bool            ready = true;
+
+    while (ready)
+    {
+        portENTER_CRITICAL(&timed_spinlock);
+        ready = (
+                    (timed_count > 0) &&
+                    (timed_events[timed_first].due <= esp_timer_get_time())
+                );
+        if (ready)
+        {
+            event = timed_events[timed_first];
+            timed_first = (timed_first + 1) % MAX_WAITING;
+            --timed_count;
+        }
+        portEXIT_CRITICAL(&timed_spinlock);
+
+        if (
+               (ready) &&
+               (event.event_type == EVENT_PRESS)
+           )
+        {
+            closeLine(event.paddle_type, MAX_TIMED_CLOSED_US);
+        }
+        else if (ready)
+        {
+            openLines();
+        }
+    }
+
+    waitForTimed();
+}
+
 #ifdef LOW_POWER_MODE
 
 ///
@@ -305,8 +511,7 @@ static void disableUARTConsole(void)
 ///
 /// @fn: initGPIO
 /// @details Configures GPIO pins for radio keying outputs (RADIO_KEY, DIT, DAH),
-///          internal antenna selection, and the timer that limits how long the
-///          key lines can stay closed
+///          internal antenna selection, and the timers for the key lines
 ///
 /// @param[in] none
 ///
@@ -320,8 +525,15 @@ static void initGPIO(void)
         .name = "key_closed"
     };
 
+    const esp_timer_create_args_t timed_args =
+    {
+        .callback = keyTimed,
+        .name = "key_timed"
+    };
+
     // Without this timer the key lines have no time limit, so don't run
     ESP_ERROR_CHECK(esp_timer_create(&timer_args, &closed_timer));
+    ESP_ERROR_CHECK(esp_timer_create(&timed_args, &timed_timer));
 
     //
     // Choose "open" before the pins become outputs, as an output starts low,
@@ -400,6 +612,20 @@ static void processPaddlePacket(const uint8_t *data, uint16_t len)
     stats.packets_received++;
     portEXIT_CRITICAL(&stats_spinlock);
 
+    if (packet->mode == MODE_TIMED)
+    {
+        if (packet->event_type == EVENT_STOP)
+        {
+            dropTimed();
+            openLines();
+        }
+        else
+        {
+            addTimed(packet);
+        }
+        return;
+    }
+
 #if (DIRECT_KEYING==1)
     //
     // Key GPIO directly in BLE callback for lowest latency.
@@ -408,7 +634,7 @@ static void processPaddlePacket(const uint8_t *data, uint16_t len)
     //
     if (packet->event_type == EVENT_PRESS)
     {
-        closeLine(packet->paddle_type);
+        closeLine(packet->paddle_type, MAX_CLOSED_US);
         if (packet->paddle_type == PADDLE_DIT)
         {
             portENTER_CRITICAL(&stats_spinlock);
@@ -558,6 +784,7 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
 
         case BLE_GAP_EVENT_DISCONNECT:
             // First of all: the release may have been lost with the link
+            dropTimed();
             openLines();
 
             ESP_LOGI(TAG, ">>> BLE disconnected; reason=%d (restarting advertising)", event->disconnect.reason);
@@ -735,6 +962,7 @@ static void on_sync(void)
 static void on_reset(int reason)
 {
     // The link is gone, and there may be no disconnect event
+    dropTimed();
     openLines();
 
     ESP_LOGE(TAG, "NimBLE host reset; reason=%d", reason);
@@ -936,7 +1164,7 @@ static void radioKeyingTask(void *pvParameters)
             if (packet.event_type == EVENT_PRESS)
             {
                 // PRESS event - key transmitter ON immediately
-                closeLine(packet.paddle_type);
+                closeLine(packet.paddle_type, MAX_CLOSED_US);
 
                 if (packet.paddle_type == PADDLE_DIT)
                 {
