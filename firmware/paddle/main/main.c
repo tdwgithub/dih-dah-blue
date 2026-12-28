@@ -86,10 +86,11 @@
 //
 #define BLE_GAP_CONNECT_TIMEOUT_MS         (5000)
 #define BLE_GAP_DISCONNECT_TIMEOUT_MS      (5000)
-#define ULP_POLLING_INTERVAL               (10000)  // 10ms polling (power optimized, still very responsive)
+#define ULP_POLLING_INTERVAL               (PADDLE_POLL_MS * 1000)  // In us (power optimized, still very responsive)
 #define QUEUE_TASK_PRIORITY                (6)
-#define FAST_CW_THRESHOLD_MS               (30)     // Press duration below this → ~40+ WPM
+#define FAST_CW_THRESHOLD_MS               (300)    // A shorter press means CW is being sent, so use the fast interval
 #define FAST_CW_REVERT_MS                  (1000)   // Revert to normal interval after 1s without fast events
+#define BLE_LINK_TIMEOUT                   (200)    // 2 s (200 x 10ms) - a lost link must be noticed soon, as the key may be closed
 #define BLE_ITVL_NORMAL                    (12)     // 15ms (12 × 1.25ms) - power-optimized
 #define BLE_ITVL_FAST                      (6)      // 7.5ms (6 × 1.25ms) - minimum latency for fast CW
 
@@ -453,7 +454,7 @@ static int nimble_gap_event(struct ble_gap_event *event, void *arg)
                         .itvl_min = 12,             // 15ms (12 * 1.25ms) - power optimized
                         .itvl_max = 12,             // 15ms (12 * 1.25ms) - keep same as min
                         .latency = 0,               // No latency
-                        .supervision_timeout = 3200, // 32 seconds (3200 * 10ms)
+                        .supervision_timeout = BLE_LINK_TIMEOUT,
                         .min_ce_len = 0,
                         .max_ce_len = 0,
                     };
@@ -780,7 +781,7 @@ static bool tryDirectConnect(void)
         .itvl_min = 12,             // 15ms (power optimized)
         .itvl_max = 12,             // 15ms
         .latency = 0,
-        .supervision_timeout = 3200, // 32 seconds
+        .supervision_timeout = BLE_LINK_TIMEOUT,
         .min_ce_len = 0,
         .max_ce_len = 0,
     };
@@ -940,7 +941,7 @@ static void updateBleInterval(bool fast)
         .itvl_min            = fast ? BLE_ITVL_FAST : BLE_ITVL_NORMAL,
         .itvl_max            = fast ? BLE_ITVL_FAST : BLE_ITVL_NORMAL,
         .latency             = 0,
-        .supervision_timeout = 3200,
+        .supervision_timeout = BLE_LINK_TIMEOUT,
         .min_ce_len          = 0,
         .max_ce_len          = 0,
     };

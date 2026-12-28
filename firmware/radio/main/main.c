@@ -65,20 +65,10 @@
 #define SET_IO(io, state)               do {gpio_hold_dis(io);  gpio_set_level(io, state); gpio_hold_en(io); } while (0)
 
 //
-// Optional LED for visual feedback (shared with RADIO_KEY_GPIO)
+// The longest that a key line may stay closed.  If a release never comes, the
+// lines open by themselves.
 //
-#define USE_OPTIONAL_LED               (1)
-#define LED_GPIO                       RADIO_KEY_GPIO  // LED connected to overall keying output
-
-#ifdef USE_OPTIONAL_LED
-    #define LED_ON()                   SET_IO(LED_GPIO, RELAY_ACTIVE)
-    #define LED_OFF()                  SET_IO(LED_GPIO, RELAY_ACTIVE ^ 1)
-    #define LED_PULSE()                do { LED_ON(); vTaskDelay(pdMS_TO_TICKS(50)); LED_OFF(); } while(0)
-#else
-    #define LED_ON()
-    #define LED_OFF()
-    #define LED_PULSE()
-#endif
+#define MAX_CLOSED_US                  (10 * 1000 * 1000)
 
 //
 // Logging macros - in LOW_POWER_MODE, verbose logs are completely disabled
@@ -152,18 +142,9 @@ typedef enum
 } event_type_t;
 
 //
-// LED flash state machine
+// Opens the key lines if they have been closed for too long
 //
-typedef enum
-{
-    LED_IDLE = 0,
-    LED_FLASH_CONNECT,     // 3 quick flashes for connection
-    LED_FLASH_DISCONNECT   // 2 slower flashes for disconnection
-} led_flash_state_t;
-
-static led_flash_state_t led_flash_state = LED_IDLE;
-static uint8_t led_flash_step = 0;
-static esp_timer_handle_t led_timer = NULL;
+static esp_timer_handle_t closed_timer = NULL;
 
 //
 // NimBLE connection handle
@@ -191,7 +172,7 @@ static struct
     uint32_t disconnections;
 } stats = {0};
 
-// Spinlock for protecting stats and LED state from concurrent access
+// Spinlock for protecting stats from concurrent access
 static portMUX_TYPE stats_spinlock = portMUX_INITIALIZER_UNLOCKED;
 
 //
@@ -213,112 +194,85 @@ static uint64_t last_key_end_time = 0;
 // INTERNAL PROTOTYPES
 // =============================================
 
+static void closeLine(uint8_t paddle_type);
+static void openLines(void);
+static void closedTooLong(void *arg);
 static void startAdvertising(void);
 
 // =============================================
-// LED FLASH STATE MACHINE
+// KEY LINES
 // =============================================
 
-// Flash pattern timing (microseconds)
-#define LED_FLASH_FAST_US      80000   // 80ms for quick flashes
-#define LED_FLASH_SLOW_US      350000  // 200ms for slow flashes
+///
+/// @fn: closeLine
+/// @details Closes a paddle's key line and the straight-key line, and limits
+///          how long they can stay closed.
+///
+/// @param[in] paddle_type - PADDLE_DIT or PADDLE_DAH
+///
+/// @returns none
+///
+static void closeLine(uint8_t paddle_type)
+{
+    esp_err_t       ret = ESP_OK;
+
+    SET_IO(RADIO_KEY_GPIO, RELAY_ACTIVE);
+    if (paddle_type == PADDLE_DIT)
+    {
+        SET_IO(DIT_GPIO, RELAY_ACTIVE);
+    }
+    else
+    {
+        SET_IO(DAH_GPIO, RELAY_ACTIVE);
+    }
+
+    //
+    // The time runs from the first line to close, so further presses don't
+    // extend it: the timer is then already running, which isn't an error.
+    // It is started after closing the line, so that a line can never be
+    // closed without it.
+    //
+    ret = esp_timer_start_once(closed_timer, MAX_CLOSED_US);
+    if (
+           (ret != ESP_OK) &&
+           (ret != ESP_ERR_INVALID_STATE)
+       )
+    {
+        openLines();
+    }
+}
 
 ///
-/// @fn: ledTimerCallback
-/// @details One-shot timer callback that advances the LED flash state machine.
-///          Schedules next step only if pattern is incomplete, preserving power.
+/// @fn: openLines
+/// @details Opens every key line.
+///
+/// @param[in] none
+///
+/// @returns none
+///
+static void openLines(void)
+{
+    SET_IO(RADIO_KEY_GPIO, RELAY_ACTIVE ^ 1);
+    SET_IO(DIT_GPIO, RELAY_ACTIVE ^ 1);
+    SET_IO(DAH_GPIO, RELAY_ACTIVE ^ 1);
+
+    // Not running if the lines were already open, which doesn't matter
+    (void)esp_timer_stop(closed_timer);
+}
+
+///
+/// @fn: closedTooLong
+/// @details Timer callback: opens the key lines, as no release has come.  They
+///          stay open until the next press.
 ///
 /// @param[in] arg - timer callback argument (unused)
 ///
 /// @returns none
 ///
-static void ledTimerCallback(void *arg)
+static void closedTooLong(void *arg)
 {
-    bool led_on = (led_flash_step % 2) == 0;  // Even steps = ON, odd = OFF
-    uint32_t next_delay_us = 0;
-    bool pattern_complete = false;
-
-    switch (led_flash_state)
-    {
-        case LED_FLASH_CONNECT:
-            // Pattern: ON-off-ON-off-ON-off (6 steps, 3 flashes)
-            if (led_flash_step >= 6)
-            {
-                pattern_complete = true;
-            }
-            else
-            {
-                if (led_on) LED_ON(); else LED_OFF();
-                next_delay_us = LED_FLASH_FAST_US;
-            }
-            break;
-
-        case LED_FLASH_DISCONNECT:
-            // Pattern: ON-off-ON-off (4 steps, 2 flashes)
-            if (led_flash_step >= 4)
-            {
-                pattern_complete = true;
-            }
-            else
-            {
-                if (led_on) LED_ON(); else LED_OFF();
-                next_delay_us = LED_FLASH_SLOW_US;
-            }
-            break;
-
-        case LED_IDLE:
-        default:
-            pattern_complete = true;
-        break;
-    }
-
-    if (pattern_complete)
-    {
-        led_flash_state = LED_IDLE;
-        led_flash_step = 0;
-        LED_OFF();
-        // Timer stops here - no more wakeups until next event
-    }
-    else
-    {
-        led_flash_step++;
-        esp_timer_start_once(led_timer, next_delay_us);
-    }
-}
-
-///
-/// @fn: startLedPattern
-/// @details Initiates an LED flash pattern. Uses one-shot timer to minimize
-///          power consumption - timer only runs during active pattern.
-///
-/// @param[in] pattern - the flash pattern to start
-///
-/// @returns none
-///
-static void startLedPattern(led_flash_state_t pattern)
-{
-#ifdef USE_OPTIONAL_LED
-    // Protect LED state transitions from concurrent access
-    portENTER_CRITICAL(&stats_spinlock);
-
-    // Stop any in-progress pattern
-    if (led_timer != NULL)
-    {
-        esp_timer_stop(led_timer);
-    }
-
-    led_flash_state = pattern;
-    led_flash_step = 0;
-
-    portEXIT_CRITICAL(&stats_spinlock);
-
-    // Start pattern with LED on, schedule first toggle
-    LED_ON();
-    led_flash_step++;
-
-    uint32_t first_delay = (pattern == LED_FLASH_CONNECT) ? LED_FLASH_FAST_US : LED_FLASH_SLOW_US;
-    esp_timer_start_once(led_timer, first_delay);
-#endif
+    openLines();
+    ESP_LOGW(TAG, "Key lines opened: closed for too long");
 }
 
 #ifdef LOW_POWER_MODE
@@ -351,7 +305,8 @@ static void disableUARTConsole(void)
 ///
 /// @fn: initGPIO
 /// @details Configures GPIO pins for radio keying outputs (RADIO_KEY, DIT, DAH),
-///          internal antenna selection, and optional LED indicator
+///          internal antenna selection, and the timer that limits how long the
+///          key lines can stay closed
 ///
 /// @param[in] none
 ///
@@ -359,6 +314,21 @@ static void disableUARTConsole(void)
 ///
 static void initGPIO(void)
 {
+    const esp_timer_create_args_t timer_args =
+    {
+        .callback = closedTooLong,
+        .name = "key_closed"
+    };
+
+    // Without this timer the key lines have no time limit, so don't run
+    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &closed_timer));
+
+    //
+    // Choose "open" before the pins become outputs, as an output starts low,
+    // which would close the lines for a moment
+    //
+    openLines();
+
     // Configure radio keying outputs (all three)
     gpio_config_t io_conf =
     {
@@ -379,9 +349,7 @@ static void initGPIO(void)
     // to input/low unless gpio_hold_en() is called. Hold must be released before
     // each gpio_set_level() and re-enabled afterward.
     //
-    SET_IO(RADIO_KEY_GPIO, RELAY_ACTIVE ^ 1);
-    SET_IO(DIT_GPIO, RELAY_ACTIVE ^ 1);
-    SET_IO(DAH_GPIO, RELAY_ACTIVE ^ 1);
+    openLines();
 
     //
     // Configure internal antenna for XIAO ESP32C6 - reuse io_conf
@@ -401,17 +369,8 @@ static void initGPIO(void)
     gpio_set_level(INTERNAL_ANTENNA_GPIO, 0);  // LOW = internal PCB antenna
     LOG_VERBOSE(TAG, "Internal antenna configured (GPIO3=LOW, GPIO14=LOW)");
 
-    // Create one-shot timer for LED flash patterns (power-efficient)
-    // Note: LED_GPIO shares RADIO_KEY_GPIO, already configured above
-#ifdef USE_OPTIONAL_LED
-    const esp_timer_create_args_t led_timer_args = {
-        .callback = ledTimerCallback,
-        .name = "led_flash"
-    };
-    esp_timer_create(&led_timer_args, &led_timer);
-#endif
-    LOG_VERBOSE(TAG, "GPIO configured: KEY=%d, DIT=%d, DAH=%d, LED=%d",
-             RADIO_KEY_GPIO, DIT_GPIO, DAH_GPIO, LED_GPIO);
+    LOG_VERBOSE(TAG, "GPIO configured: KEY=%d, DIT=%d, DAH=%d",
+             RADIO_KEY_GPIO, DIT_GPIO, DAH_GPIO);
     ESP_LOGI(TAG, "initGPIO() complete");
 }
 
@@ -449,19 +408,15 @@ static void processPaddlePacket(const uint8_t *data, uint16_t len)
     //
     if (packet->event_type == EVENT_PRESS)
     {
-        SET_IO(RADIO_KEY_GPIO, RELAY_ACTIVE);
+        closeLine(packet->paddle_type);
         if (packet->paddle_type == PADDLE_DIT)
         {
-            SET_IO(DIT_GPIO, RELAY_ACTIVE);
-
             portENTER_CRITICAL(&stats_spinlock);
             stats.dits_received++;
             portEXIT_CRITICAL(&stats_spinlock);
         }
         else
         {
-            SET_IO(DAH_GPIO, RELAY_ACTIVE);
-
             portENTER_CRITICAL(&stats_spinlock);
             stats.dahs_received++;
             portEXIT_CRITICAL(&stats_spinlock);
@@ -469,9 +424,7 @@ static void processPaddlePacket(const uint8_t *data, uint16_t len)
     }
     else // EVENT_RELEASE
     {
-        SET_IO(RADIO_KEY_GPIO, RELAY_ACTIVE ^ 1);
-        SET_IO(DIT_GPIO, RELAY_ACTIVE ^ 1);
-        SET_IO(DAH_GPIO, RELAY_ACTIVE ^ 1);
+        openLines();
     }
 #else
     // Queue packet for async processing
@@ -598,19 +551,20 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
                 portENTER_CRITICAL(&stats_spinlock);
                 stats.connections++;
                 portEXIT_CRITICAL(&stats_spinlock);
-                startLedPattern(LED_FLASH_CONNECT);  // 3 quick flashes
                 // Connection interval is managed by the paddle side (central),
                 // which adapts it based on detected CW speed. Do not counter-request here.
             }
         break;
 
         case BLE_GAP_EVENT_DISCONNECT:
+            // First of all: the release may have been lost with the link
+            openLines();
+
             ESP_LOGI(TAG, ">>> BLE disconnected; reason=%d (restarting advertising)", event->disconnect.reason);
             client_connected = false;
             portENTER_CRITICAL(&stats_spinlock);
             stats.disconnections++;
             portEXIT_CRITICAL(&stats_spinlock);
-            startLedPattern(LED_FLASH_DISCONNECT);  // 2 slower flashes
 
             // Restart advertising
             startAdvertising();
@@ -780,6 +734,9 @@ static void on_sync(void)
 ///
 static void on_reset(int reason)
 {
+    // The link is gone, and there may be no disconnect event
+    openLines();
+
     ESP_LOGE(TAG, "NimBLE host reset; reason=%d", reason);
 }
 
@@ -979,18 +936,16 @@ static void radioKeyingTask(void *pvParameters)
             if (packet.event_type == EVENT_PRESS)
             {
                 // PRESS event - key transmitter ON immediately
-                SET_IO(RADIO_KEY_GPIO, RELAY_ACTIVE);
+                closeLine(packet.paddle_type);
 
                 if (packet.paddle_type == PADDLE_DIT)
                 {
-                    SET_IO(DIT_GPIO, RELAY_ACTIVE);
                     portENTER_CRITICAL(&stats_spinlock);
                     stats.dits_received++;
                     portEXIT_CRITICAL(&stats_spinlock);
                 }
                 else
                 {
-                    SET_IO(DAH_GPIO, RELAY_ACTIVE);
                     portENTER_CRITICAL(&stats_spinlock);
                     stats.dahs_received++;
                     portEXIT_CRITICAL(&stats_spinlock);
@@ -1003,9 +958,7 @@ static void radioKeyingTask(void *pvParameters)
             else // EVENT_RELEASE
             {
                 // RELEASE event - key transmitter OFF immediately
-                SET_IO(RADIO_KEY_GPIO, RELAY_ACTIVE ^ 1);
-                SET_IO(DIT_GPIO, RELAY_ACTIVE ^ 1);
-                SET_IO(DAH_GPIO, RELAY_ACTIVE ^ 1);
+                openLines();
 
             #ifndef LOW_POWER_MODE
                 LOG_VERBOSE(TAG, "Keyed OFF: %s (duration was %d ms)", paddle_str, packet.duration_ms);

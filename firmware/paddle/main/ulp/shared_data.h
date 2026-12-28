@@ -37,6 +37,8 @@ extern "C" {
 // shared_data.h - Include in both HP and ULP projects
 #define MAX_QUEUE_SIZE              64      // Increased from 32 to reduce overflow risk
 #define DEBOUNCE_TIME_US            50000   // 50ms debounce
+#define PADDLE_POLL_MS              (10)    // How often the ULP reads the paddles, and so its clock's step
+#define MIN_PRESS_MS                (20)    // A release sooner than this is taken for contact bounce
 
 // BLE Server configuration (radio-side device info)
 #define RADIO_SERVICE_UUID16        0x1234

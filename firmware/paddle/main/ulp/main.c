@@ -162,8 +162,11 @@ static void debounce_and_process_gpio(int gpio_num, bool *pressed_state, uint32_
         // Release detected
         uint32_t duration_ms = msTicks - *press_time;
 
-        // Only queue release if duration is reasonable (filter bounces)
-        if (duration_ms > 5)  // Minimum 5ms to filter bounces
+        //
+        // Sooner than this it may be contact bounce.  The paddle is still
+        // taken as pressed, so a real release is seen at a later poll.
+        //
+        if (duration_ms >= MIN_PRESS_MS)
         {
             *pressed_state = false;
 
@@ -227,14 +230,15 @@ void main(void)
     wakeupCause = ulp_lp_core_get_wakeup_cause();
 
     //
-    // We keep a monotonically-increasing "tick" value
-    // that represents the # of milliseconds since startup.
+    // We keep a monotonically-increasing value that represents
+    // the # of milliseconds since startup.  It goes up by the
+    // time between polls, as the timer wakes us once per poll.
     // This allows us to put timing into each paddle transition
     // record that is added to the queue.
     //
     if (wakeupCause & ULP_LP_CORE_WAKEUP_SOURCE_LP_TIMER)
     {
-        ++msTicks;  // 1 mS per tick
+        msTicks += PADDLE_POLL_MS;
     }
 
     // Process paddles
