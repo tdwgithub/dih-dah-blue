@@ -182,6 +182,15 @@ static esp_timer_handle_t timed_timer = NULL;
 static portMUX_TYPE timed_spinlock = portMUX_INITIALIZER_UNLOCKED;
 
 //
+// Keeps the unit out of light sleep while a paddle or other sender is
+// connected.  At the short intervals the link uses, the unit can fail to wake
+// from light sleep.  The outputs would then keep their state, and as no timer
+// runs in light sleep, nothing would open them.
+//
+static esp_pm_lock_handle_t awake_lock = NULL;
+static bool is_awake = false;       // The lock is held
+
+//
 // NimBLE connection handle
 //
 static uint16_t conn_handle = 0;
@@ -231,6 +240,7 @@ static uint64_t last_key_end_time = 0;
 
 static void closeLine(uint8_t paddle_type, uint64_t max_closed_us);
 static void openLines(void);
+static void stayAwake(bool on);
 static void closedTooLong(void *arg);
 static void addTimed(const ble_morse_packet_t *packet);
 static void dropTimed(void);
@@ -241,6 +251,34 @@ static void startAdvertising(void);
 // =============================================
 // KEY LINES
 // =============================================
+
+///
+/// @fn: stayAwake
+/// @details Keeps the unit awake, or lets it sleep again.  Called only from
+///          the NimBLE host task.
+///
+/// @param[in] on - true to stay awake
+///
+/// @returns none
+///
+static void stayAwake(bool on)
+{
+    if (
+           (on) &&
+           (!is_awake)
+       )
+    {
+        ESP_ERROR_CHECK(esp_pm_lock_acquire(awake_lock));
+    }
+    else if (
+                (!on) &&
+                (is_awake)
+            )
+    {
+        ESP_ERROR_CHECK(esp_pm_lock_release(awake_lock));
+    }
+    is_awake = on;
+}
 
 ///
 /// @fn: closeLine
@@ -531,7 +569,8 @@ static void initGPIO(void)
         .name = "key_timed"
     };
 
-    // Without this timer the key lines have no time limit, so don't run
+    // Without these the key lines have no time limit, so don't run
+    ESP_ERROR_CHECK(esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "connected", &awake_lock));
     ESP_ERROR_CHECK(esp_timer_create(&timer_args, &closed_timer));
     ESP_ERROR_CHECK(esp_timer_create(&timed_args, &timed_timer));
 
@@ -771,6 +810,7 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
 
             if (event->connect.status == 0)
             {
+                stayAwake(true);
                 ESP_LOGI(TAG, ">>> Advertising STOPPED (client connected)");
                 conn_handle = event->connect.conn_handle;
                 client_connected = true;
@@ -786,6 +826,7 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
             // First of all: the release may have been lost with the link
             dropTimed();
             openLines();
+            stayAwake(false);
 
             ESP_LOGI(TAG, ">>> BLE disconnected; reason=%d (restarting advertising)", event->disconnect.reason);
             client_connected = false;
@@ -964,6 +1005,7 @@ static void on_reset(int reason)
     // The link is gone, and there may be no disconnect event
     dropTimed();
     openLines();
+    stayAwake(false);
 
     ESP_LOGE(TAG, "NimBLE host reset; reason=%d", reason);
 }

@@ -21,7 +21,7 @@ Both boards are built around the Seeed Studio XIAO ESP32-C6. The module provides
 
 **Paddle side:** The ULP core debounces the paddle inputs, places time-stamped events on a queue shared with the HP core, then wakes the HP core. The HP core re-establishes the BLE link if needed and sends each queued event to the radio side. While the link is idle, the HP core steps down from light sleep to deep sleep. A paddle tap wakes everything back up, and the LED blinks three times quickly once the link is up.
 
-**Radio side:** Accepts the connection, receives paddle events and drives the relay outputs to match. For safety, it opens all the outputs if the link is lost, which it notices within about 2 seconds, and never keeps them closed for more than 10 seconds at a time.
+**Radio side:** Accepts the connection, receives paddle events and drives the relay outputs to match. For safety, it opens all the outputs if the link is lost, which it notices within about 2 seconds, and never keeps them closed for more than 10 seconds at a time. It stays awake while something is connected, and sleeps between advertisements otherwise.
 
 ## Repository layout
 
@@ -81,7 +81,7 @@ To force a XIAO into the bootloader, hold **BOOT** (SW2) while pressing **RESET/
 ### Current limitations / ideas for future versions
 
 - The paddle mode is fixed at NORMAL. REVERSED, IAMBIC_A and IAMBIC_B are defined but not yet selectable.
-- Each event carries a timestamp, but the radio side doesn't yet use it to reconstruct paddle timing.
+- Each event carries a timestamp. The radio side uses it only for a sender that makes its own Morse (mode 100); a paddle's events are keyed as they arrive.
 - Settings could be made configurable through the BOOT button, a serial console or a phone app.
 
 ## Enclosure
