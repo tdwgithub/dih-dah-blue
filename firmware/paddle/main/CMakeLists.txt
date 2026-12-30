@@ -12,7 +12,7 @@
 
 
 # Set usual component variables
-set(app_sources "main.c")
+set(app_sources "main.c" "pairing.c")
 
 idf_component_register(SRCS ${app_sources}
                        REQUIRES

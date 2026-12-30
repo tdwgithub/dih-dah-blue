@@ -23,6 +23,19 @@ Both boards are built around the Seeed Studio XIAO ESP32-C6. The module provides
 
 **Radio side:** Accepts the connection, receives paddle events and drives the relay outputs to match. For safety, it opens all the outputs if the link is lost, which it notices within about 2 seconds, and never keeps them closed for more than 10 seconds at a time. It stays awake while something is connected, and sleeps between advertisements otherwise.
 
+## Pairing
+
+The radio side only accepts devices that are paired with it, so nobody else in range can key your rig. Pair once; both units remember it with the power off.
+
+1. **Radio side:** hold **BOOT** (SW2) for 3 seconds. The LED blinks slowly, and one new device can pair within the next minute.
+2. **Paddle side:** tap the paddle to wake it, then hold its **BOOT** button for 3 seconds. Both LEDs flash quickly when the units have paired.
+
+The paddle uses one radio side at a time. The radio side remembers up to 8 devices; hold its BOOT button for 10 seconds to forget them all (three long flashes).
+
+- Don't hold BOOT while pressing RESET/EN or switching on: that starts the bootloader. Press RESET/EN again to leave it.
+- The radio side's LED shares GPIO1 with the straight-key output. On this board only the LED uses that pin, but if you have wired a key line to it yourself, disconnect the rig before pairing, as the blinking would key it.
+- Writing a complete release file to a unit erases its pairing. Pair again afterwards, on both units.
+
 ## Repository layout
 
 ```
@@ -82,7 +95,7 @@ To force a XIAO into the bootloader, hold **BOOT** (SW2) while pressing **RESET/
 
 - The paddle mode is fixed at NORMAL. REVERSED, IAMBIC_A and IAMBIC_B are defined but not yet selectable.
 - Each event carries a timestamp. The radio side uses it only for a sender that makes its own Morse (mode 100); a paddle's events are keyed as they arrive.
-- Settings could be made configurable through the BOOT button, a serial console or a phone app.
+- Settings could be made configurable through a serial console or a phone app.
 
 ## Enclosure
 

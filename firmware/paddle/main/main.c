@@ -103,12 +103,7 @@
 // Share structures between HP and ULP cores
 //
 #include "ulp/shared_data.h"
-
-//
-// Configuration Button IO. (Not currently doing anything)
-// Define button GPIO since it's missing from shared_data.h
-//
-#define BUTTON_GPIO                        GPIO_NUM_9
+#include "pairing.h"
 
 //
 // Optional LED definitions
@@ -261,9 +256,18 @@ static bool                     ble_fast_mode = false;
 static uint64_t                 last_fast_event_ms = 0;
 
 // LED flash state machine for non-blocking connection indication
+#define FLASH_CONNECTED_MS                 (150)        // Between toggles
+#define FLASH_PAIRED_MS                    (100)
+#define FLASH_PAIRING_MS                   (500)
 static volatile bool            connection_flash_pending = false;
 static uint8_t                  connection_flash_count = 0;
+static uint8_t                  connection_flash_toggles = 0;   // How many before it ends
+static uint32_t                 connection_flash_ms = 0;        // Between toggles
 static uint64_t                 connection_flash_next_time = 0;
+
+// Has the host task start or stop pairing, as the button is watched elsewhere
+static struct ble_npl_event     pairing_event;
+static volatile bool            pairing_requested = false;      // The button was held
 
 //
 // Prototypes
@@ -280,6 +284,9 @@ static void nimble_on_sync(void);
 static void nimble_on_reset(int reason);
 static void nimble_host_task(void *param);
 static void startScanAndConnect(void);
+static void connectToRadio(void);
+static void flashLED(uint8_t flashes, uint32_t toggle_ms);
+static void handlePairing(struct ble_npl_event *event);
 
 // $$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$
 // $$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$
@@ -384,55 +391,9 @@ static int nimble_gap_event(struct ble_gap_event *event, void *arg)
         case BLE_GAP_EVENT_DISC:
             // Device discovered during scan
             {
-                const struct ble_hs_adv_field *name_field = NULL;
-                uint8_t *name_data = NULL;
-                uint8_t name_len = 0;
-
-                // Parse advertising data for complete local name
-                int find_rc = ble_hs_adv_find_field(BLE_HS_ADV_TYPE_COMP_NAME,
-                                                    event->disc.data,
-                                                    event->disc.length_data,
-                                                    &name_field);
-
-                if (find_rc == 0 && name_field)
+                if (pairing_isWanted(&event->disc))
                 {
-                    name_data = (uint8_t *)name_field->value;
-                    name_len = name_field->length;
-                }
-                else
-                {
-                    // Try short name
-                    find_rc = ble_hs_adv_find_field(BLE_HS_ADV_TYPE_INCOMP_NAME,
-                                                    event->disc.data,
-                                                    event->disc.length_data,
-                                                    &name_field);
-
-                    if (find_rc == 0 && name_field)
-                    {
-                        name_data = (uint8_t *)name_field->value;
-                        name_len = name_field->length;
-                    }
-                }
-
-                // Log devices with names OR our target MAC
-                if (name_data)
-                {
-                    ESP_LOGI(TAG, "BLE device: Name=%.*s RSSI=%d",
-                             name_len, name_data, event->disc.rssi);
-                }
-
-                //
-                // Check if this is the radio server
-                // Note: NimBLE may include null terminator, so check if name starts with our target
-                //
-                if (
-                        (name_data) &&
-                        (name_len >= strlen(RADIO_DEVICE_NAME)) &&
-                        (memcmp(name_data, RADIO_DEVICE_NAME, strlen(RADIO_DEVICE_NAME)) == 0)
-                    )
-                {
-                    ESP_LOGI(TAG, ">>> MATCH! Found radio server: %s", RADIO_DEVICE_NAME);
-                    ESP_LOGI(TAG, "Radio RSSI: %d", event->disc.rssi);
+                    ESP_LOGI(TAG, ">>> MATCH! Found radio server, RSSI: %d", event->disc.rssi);
 
                     // Save the address to RTC memory for fast reconnection after sleep
                     memcpy(&rtc_ble_cache.radio_mac_addr, &event->disc.addr, sizeof(ble_addr_t));
@@ -473,7 +434,13 @@ static int nimble_gap_event(struct ble_gap_event *event, void *arg)
         case BLE_GAP_EVENT_DISC_COMPLETE:
             ESP_LOGI(TAG, "Scan complete");
             is_scanning = false;
-            if (!rtc_ble_cache.radio_mac_cached)
+            if (
+                   (pairing_isOpen()) ||
+                   (
+                       (pairing_hasRadio(NULL)) &&
+                       (!rtc_ble_cache.radio_mac_cached)
+                   )
+               )
             {
                 ESP_LOGW(TAG, "Radio server not found, retrying in 1 second...");
                 // Retry after brief delay to allow radio to start advertising
@@ -495,25 +462,12 @@ static int nimble_gap_event(struct ble_gap_event *event, void *arg)
                     conn_handle = event->connect.conn_handle;
                     ESP_LOGI(TAG, "Connected to radio server, conn_handle: %d", conn_handle);
 
-                    // Trigger LED flash state machine (non-blocking)
-                    connection_flash_pending = true;
-                    connection_flash_count = 0;
-                    connection_flash_next_time = esp_timer_get_time() / 1000;
-
-                    // Small delay to ensure GATT server is ready (50ms)
-                    vTaskDelay(pdMS_TO_TICKS(50));
-
-                    // Discover services
-                    rc = ble_gattc_disc_all_svcs(conn_handle, gatt_disc_svc_cb, NULL);
+                    // The radio takes messages only over an encrypted link
+                    rc = pairing_secure(conn_handle);
                     if (rc != 0)
                     {
-                        ESP_LOGE(TAG, "Failed to discover services; rc=%d", rc);
-                        // Try to disconnect and reconnect
+                        ESP_LOGE(TAG, "Failed to start encryption; rc=%d", rc);
                         ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
-                    }
-                    else
-                    {
-                        ESP_LOGI(TAG, "Service discovery initiated");
                     }
                 }
             }
@@ -524,14 +478,56 @@ static int nimble_gap_event(struct ble_gap_event *event, void *arg)
                 is_connecting = false;
                 conn_handle = BLE_HS_CONN_HANDLE_NONE;
 
+                if (pairing_isOpen())
+                {
+                    startScanAndConnect();
+                }
                 // If this was a fast reconnect attempt that failed, try scanning
-                if (rtc_ble_cache.radio_mac_cached && !is_scanning)
+                else if (rtc_ble_cache.radio_mac_cached && !is_scanning)
                 {
                     ESP_LOGI(TAG, "Fast reconnect failed, falling back to scan");
                     rtc_ble_cache.radio_mac_cached = false;  // Invalidate cache, force scan
                     startScanAndConnect();
                 }
             }
+        break;
+
+        case BLE_GAP_EVENT_ENC_CHANGE:
+        {
+            bool    was_pairing = pairing_isOpen();
+
+            if (
+                   (event->enc_change.status == 0) &&
+                   (pairing_finish(event->enc_change.conn_handle))
+               )
+            {
+                if (was_pairing)
+                {
+                    flashLED(10, FLASH_PAIRED_MS);
+                }
+                else
+                {
+                    flashLED(3, FLASH_CONNECTED_MS);
+                }
+
+                // Discover services
+                rc = ble_gattc_disc_all_svcs(conn_handle, gatt_disc_svc_cb, NULL);
+                if (rc != 0)
+                {
+                    ESP_LOGE(TAG, "Failed to discover services; rc=%d", rc);
+                    ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+                }
+                else
+                {
+                    ESP_LOGI(TAG, "Service discovery initiated");
+                }
+            }
+            else
+            {
+                ESP_LOGE(TAG, "The radio refused this paddle; status=%d", event->enc_change.status);
+                ble_gap_terminate(event->enc_change.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            }
+        }
         break;
 
         case BLE_GAP_EVENT_DISCONNECT:
@@ -556,6 +552,12 @@ static int nimble_gap_event(struct ble_gap_event *event, void *arg)
             if (system_events)
             {
                 xEventGroupSetBits(system_events, BLE_DISCONNECTED_BIT);
+            }
+
+            // The old link had to end first, or the radio wasn't ready to pair
+            if (pairing_isOpen())
+            {
+                startScanAndConnect();
             }
         break;
 
@@ -802,6 +804,109 @@ static bool tryDirectConnect(void)
 }
 
 ///
+/// @fn: connectToRadio
+/// @details Connects to the paired radio, or looks for one to pair with.  Does
+///          nothing if no radio is paired and the paddle isn't pairing.
+///
+/// @param[in] none
+///
+/// @returns none
+///
+static void connectToRadio(void)
+{
+    ble_addr_t      radio;
+
+    if (pairing_isOpen())
+    {
+        startScanAndConnect();
+    }
+    else if (pairing_hasRadio(&radio))
+    {
+        rtc_ble_cache.radio_mac_addr = radio;
+        rtc_ble_cache.radio_mac_cached = true;
+        if (!tryDirectConnect())
+        {
+            startScanAndConnect();
+        }
+    }
+    else
+    {
+        ESP_LOGW(TAG, "No radio is paired.  Hold BOOT on both units for 3 seconds");
+    }
+}
+
+///
+/// @fn: flashLED
+/// @details Has the queue task flash the LED.
+///
+/// @param[in] flashes - how many times
+/// @param[in] toggle_ms - how long it is on, and off, each time
+///
+/// @returns none
+///
+static void flashLED(uint8_t flashes, uint32_t toggle_ms)
+{
+    connection_flash_pending = false;
+    connection_flash_count = 0;
+    connection_flash_toggles = 2 * flashes;
+    connection_flash_ms = toggle_ms;
+    connection_flash_next_time = esp_timer_get_time() / 1000;
+    connection_flash_pending = true;
+}
+
+///
+/// @fn: handlePairing
+/// @details Runs in the NimBLE host task: starts pairing, or stops it when it
+///          has taken too long.
+///
+/// @param[in] event - the event (unused)
+///
+/// @returns none
+///
+static void handlePairing(struct ble_npl_event *event)
+{
+    if (pairing_isTimeUp())
+    {
+        ESP_LOGW(TAG, "No radio was ready to pair");
+        pairing_close();
+        connection_flash_pending = false;
+        HP_LED_OFF();
+        if (is_scanning)
+        {
+            ble_gap_disc_cancel();
+            is_scanning = false;
+        }
+        if (conn_handle == BLE_HS_CONN_HANDLE_NONE && !is_connecting)
+        {
+            connectToRadio();
+        }
+    }
+    else if (
+                (pairing_requested) &&
+                (!pairing_isOpen())
+            )
+    {
+        pairing_open();
+        flashLED(60, FLASH_PAIRING_MS);
+
+        // Ending a connection, or an attempt, brings an event that starts the scan
+        if (conn_handle != BLE_HS_CONN_HANDLE_NONE)
+        {
+            ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+        }
+        else if (is_connecting)
+        {
+            ble_gap_conn_cancel();
+        }
+        else
+        {
+            startScanAndConnect();
+        }
+    }
+    pairing_requested = false;
+}
+
+///
 /// @fn: nimble_on_sync
 /// @details Called when NimBLE stack is synchronized
 ///
@@ -833,14 +938,9 @@ static void nimble_on_sync(void)
 
     ESP_LOGI(TAG, "BLE address type: %d", own_addr_type);
 
-    // Start scanning
+    // Start connecting
     vTaskDelay(pdMS_TO_TICKS(100));
-
-    if (!tryDirectConnect())
-    {
-        // No cached address or direct connect failed - start scanning
-        startScanAndConnect();
-    }
+    connectToRadio();
 }
 
 ///
@@ -902,6 +1002,13 @@ static void initBluetooth(void)
     // Configure NimBLE host
     ble_hs_cfg.sync_cb = nimble_on_sync;
     ble_hs_cfg.reset_cb = nimble_on_reset;
+    pairing_init();
+    ble_npl_event_init(&pairing_event, handlePairing, NULL);
+
+    // Whatever was going on before the stack was stopped has ended
+    is_scanning = false;
+    is_connecting = false;
+    conn_handle = BLE_HS_CONN_HANDLE_NONE;
 
     // Initialize GAP and GATT services
     ble_svc_gap_init();
@@ -1109,79 +1216,6 @@ static bool processMorseEvents(uint64_t detection_time_ms)
     }
 
     return activity_detected;
-}
-
-// $$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$
-// $$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$
-//                        Configuration Button-Handling
-// $$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$
-// $$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$
-
-///
-/// @fn: buttonTask
-/// @details FreeRTOS task that monitors the setup button and handles it.
-///
-/// @param[in] pvParameters - task parameters (unused)
-///
-/// @returns none
-///
-static void buttonTask(void *pvParameters)
-{
-    // Configure button GPIO
-    gpio_config_t button_config =
-    {
-        .pin_bit_mask = (1ULL << BUTTON_GPIO),
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_NEGEDGE
-    };
-    gpio_config(&button_config);
-
-    bool        last_state = true;
-    uint32_t    press_time = 0;
-
-    while (1)
-    {
-        bool current_state = gpio_get_level(BUTTON_GPIO);
-        uint32_t current_time = esp_timer_get_time() / 1000;
-
-        if (!current_state && last_state)
-        {
-            // Button pressed
-            press_time = current_time;
-        }
-        else if (current_state && !last_state)
-        {
-            // Button released
-            uint32_t duration = current_time - press_time;
-
-            //
-            // Button debounce
-            //
-            if (duration > 50)
-            {
-                if (duration < 1000)
-                {
-                    // Short press - cycle paddle mode
-                    power_mgr.config.paddle_mode =
-                        (power_mgr.config.paddle_mode + 1) % 4;
-                    ESP_LOGI(TAG, "Paddle mode changed to %d", power_mgr.config.paddle_mode);
-                }
-                else
-                {
-                    // Long press - save config
-                    saveConfigToNVS();
-                    ESP_LOGI(TAG, "Configuration saved");
-                }
-
-                xEventGroupSetBits(system_events, BUTTON_PRESSED_BIT);
-            }
-        }
-
-        last_state = current_state;
-        vTaskDelay(pdMS_TO_TICKS(10));
-    }
 }
 
 // $$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$$
@@ -1439,7 +1473,7 @@ static void enterLightSleepMode(void)
         BLE_CONNECTED_BIT,
         pdFALSE,  // Don't clear the bit
         pdFALSE,  // Wait for the bit
-        pdMS_TO_TICKS(5000)  // 5 second timeout
+        pdMS_TO_TICKS(pairing_hasRadio(NULL) ? 5000 : 0)  // 5 second timeout, if a radio is paired
     );
 
     if (bits & BLE_CONNECTED_BIT)
@@ -1885,6 +1919,21 @@ static void queueProcessingTask(void *pvParameters)
         // Handle connection success LED flash state machine (non-blocking)
         uint64_t now = esp_timer_get_time() / 1000;
 
+        // Start pairing when the button has been held, and stop it in time
+        bool button_held = pairing_wasButtonHeld();
+        if (
+               (button_held) ||
+               (pairing_isTimeUp())
+           )
+        {
+            if (button_held)
+            {
+                pairing_requested = true;
+                xEventGroupSetBits(system_events, BUTTON_PRESSED_BIT);
+            }
+            ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &pairing_event);
+        }
+
         // Revert BLE to power-saving normal interval after 1s without fast CW events
         if (ble_fast_mode && (now - last_fast_event_ms) > FAST_CW_REVERT_MS)
         {
@@ -1895,7 +1944,7 @@ static void queueProcessingTask(void *pvParameters)
         {
             if (now >= connection_flash_next_time)
             {
-                if (connection_flash_count < 6)  // 3 flashes = 6 toggles (on, off, on, off, on, off)
+                if (connection_flash_count < connection_flash_toggles)
                 {
                     if (connection_flash_count % 2 == 0)
                         HP_LED_ON();
@@ -1903,7 +1952,7 @@ static void queueProcessingTask(void *pvParameters)
                         HP_LED_OFF();
 
                     connection_flash_count++;
-                    connection_flash_next_time = now + 150;  // 150ms between toggles for visible flashing
+                    connection_flash_next_time = now + connection_flash_ms;
                 }
                 else
                 {
@@ -2081,9 +2130,6 @@ void app_main(void)
 
     // Start event-driven queue processing task (priority 6, well above NimBLE at 3)
     xTaskCreate(queueProcessingTask, "queue_task", 4096, NULL, QUEUE_TASK_PRIORITY, &queue_task_handle);
-
-    // Start button handling task
-    //xTaskCreate(buttonTask, "button_task", 2048, NULL, 5, NULL);
 
     ESP_LOGI(TAG, "Wireless paddle system ready");
     ESP_LOGI(TAG, "Light sleep timeout: %"PRIu32" ms", power_mgr.config.light_sleep_timeout_ms);

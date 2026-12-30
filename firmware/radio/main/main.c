@@ -39,6 +39,7 @@
 #include "esp_pm.h"
 #include "esp_task_wdt.h"
 #include "soc/rtc.h"
+#include "pairing.h"
 
 
 //#define LOG_PADDLES                    (1)
@@ -170,6 +171,14 @@ typedef struct
 static esp_timer_handle_t closed_timer = NULL;
 
 //
+// The LED shares its pin with the straight-key line.  While a line is closed
+// the LED can't be used for anything else.  Protected by line_spinlock, as the
+// lines and the LED are switched from different tasks.
+//
+static bool line_closed = false;
+static portMUX_TYPE line_spinlock = portMUX_INITIALIZER_UNLOCKED;
+
+//
 // Timed messages, oldest first, and the timer that acts on them.  Protected by
 // timed_spinlock, as they arrive in one task and are keyed in another.
 //
@@ -240,6 +249,7 @@ static uint64_t last_key_end_time = 0;
 
 static void closeLine(uint8_t paddle_type, uint64_t max_closed_us);
 static void openLines(void);
+static void setLed(bool on);
 static void stayAwake(bool on);
 static void closedTooLong(void *arg);
 static void addTimed(const ble_morse_packet_t *packet);
@@ -294,6 +304,8 @@ static void closeLine(uint8_t paddle_type, uint64_t max_closed_us)
 {
     esp_err_t       ret = ESP_OK;
 
+    portENTER_CRITICAL(&line_spinlock);
+    line_closed = true;
     SET_IO(RADIO_KEY_GPIO, RELAY_ACTIVE);
     if (paddle_type == PADDLE_DIT)
     {
@@ -303,6 +315,7 @@ static void closeLine(uint8_t paddle_type, uint64_t max_closed_us)
     {
         SET_IO(DAH_GPIO, RELAY_ACTIVE);
     }
+    portEXIT_CRITICAL(&line_spinlock);
 
     //
     // The time runs from the first line to close, so further presses don't
@@ -330,12 +343,34 @@ static void closeLine(uint8_t paddle_type, uint64_t max_closed_us)
 ///
 static void openLines(void)
 {
+    portENTER_CRITICAL(&line_spinlock);
+    line_closed = false;
     SET_IO(RADIO_KEY_GPIO, RELAY_ACTIVE ^ 1);
     SET_IO(DIT_GPIO, RELAY_ACTIVE ^ 1);
     SET_IO(DAH_GPIO, RELAY_ACTIVE ^ 1);
+    portEXIT_CRITICAL(&line_spinlock);
 
     // Not running if the lines were already open, which doesn't matter
     (void)esp_timer_stop(closed_timer);
+}
+
+///
+/// @fn: setLed
+/// @details Switches the LED while pairing.  This also closes the straight-key
+///          line, which the relay on the published board isn't connected to.
+///
+/// @param[in] on - true to light it
+///
+/// @returns none
+///
+static void setLed(bool on)
+{
+    portENTER_CRITICAL(&line_spinlock);
+    if (!line_closed)
+    {
+        SET_IO(RADIO_KEY_GPIO, on ? RELAY_ACTIVE : (RELAY_ACTIVE ^ 1));
+    }
+    portEXIT_CRITICAL(&line_spinlock);
 }
 
 ///
@@ -741,7 +776,10 @@ static int gatt_char_access(uint16_t conn_handle_param, uint16_t attr_handle,
     {
         case BLE_GATT_ACCESS_OP_WRITE_CHR:
             // CRITICAL: No logging here - must be ultra-fast!
-            processPaddlePacket(ctxt->om->om_data, ctxt->om->om_len);
+            if (pairing_isTrusted(conn_handle_param))
+            {
+                processPaddlePacket(ctxt->om->om_data, ctxt->om->om_len);
+            }
             ret = 0;
         break;
 
@@ -769,7 +807,8 @@ static const struct ble_gatt_svc_def gatt_svcs[] =
             {
                 .uuid = BLE_UUID16_DECLARE(RADIO_CHAR_UUID16),
                 .access_cb = gatt_char_access,
-                .flags = BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_READ,
+                .flags = BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_WRITE_ENC |
+                         BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC,
                 .val_handle = &char_val_handle,
             },
             {
@@ -794,10 +833,12 @@ static const struct ble_gatt_svc_def gatt_svcs[] =
 /// @param[in] event - pointer to GAP event structure
 /// @param[in] arg - user argument (unused)
 ///
-/// @returns int - 0 on success
+/// @returns int - 0, or the answer to a request to pair again
 ///
 static int gap_event_handler(struct ble_gap_event *event, void *arg)
 {
+    int             ret = pairing_handleEvent(event);
+
     LOG_VERBOSE(TAG, "GAP event: type=%d", event->type);
 
     switch (event->type)
@@ -819,6 +860,10 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
                 portEXIT_CRITICAL(&stats_spinlock);
                 // Connection interval is managed by the paddle side (central),
                 // which adapts it based on detected CW speed. Do not counter-request here.
+            }
+            else
+            {
+                startAdvertising();
             }
         break;
 
@@ -870,7 +915,7 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
         break;
     }
 
-    return 0;
+    return ret;
 }
 
 // =============================================
@@ -880,7 +925,8 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
 ///
 /// @fn: startAdvertising
 /// @details Configures and starts BLE advertising with device name and service UUID.
-///          Makes radio side discoverable to paddle side client.
+///          Makes radio side discoverable to paddle side client.  Starts
+///          afresh if it is already advertising.
 ///
 /// @param[in] none
 ///
@@ -894,7 +940,9 @@ static void startAdvertising(void)
 
     LOG_VERBOSE(TAG, ">>> startAdvertising() called");
 
+    (void)ble_gap_adv_stop();
     memset(&fields, 0, sizeof(fields));
+    memset(&adv_params, 0, sizeof(adv_params));
 
     // Set flags: General discoverable + BR/EDR not supported
     fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
@@ -915,6 +963,12 @@ static void startAdvertising(void)
     fields.num_uuids16 = 1;
     fields.uuids16_is_complete = 1;
 
+    adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
+    adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    adv_params.itvl_min = BLE_ADV_ITVL_MIN;  // 500ms - power savings
+    adv_params.itvl_max = BLE_ADV_ITVL_MAX;  // 1000ms
+    pairing_setAdvertising(&adv_params, &fields);
+
     rc = ble_gap_adv_set_fields(&fields);
     if (rc != 0)
     {
@@ -924,13 +978,7 @@ static void startAdvertising(void)
 
     LOG_VERBOSE(TAG, "Advertising fields set successfully");
 
-    // Begin advertising with proper parameters
-    memset(&adv_params, 0, sizeof(adv_params));
-    adv_params.conn_mode = BLE_GAP_CONN_MODE_UND;
-    adv_params.disc_mode = BLE_GAP_DISC_MODE_GEN;
-    adv_params.itvl_min = BLE_ADV_ITVL_MIN;  // 500ms - power savings
-    adv_params.itvl_max = BLE_ADV_ITVL_MAX;  // 1000ms
-
+    // Begin advertising
     rc = ble_gap_adv_start(own_addr_type, NULL, BLE_HS_FOREVER,
                            &adv_params, gap_event_handler, NULL);
     if (rc != 0)
@@ -940,7 +988,7 @@ static void startAdvertising(void)
     }
 
     ESP_LOGI(TAG, ">>> Advertising ACTIVE (interval: %d-%dms)",
-             (BLE_ADV_ITVL_MIN * 625) / 1000, (BLE_ADV_ITVL_MAX * 625) / 1000);
+             (adv_params.itvl_min * 625) / 1000, (adv_params.itvl_max * 625) / 1000);
 }
 
 // =============================================
@@ -990,6 +1038,7 @@ static void on_sync(void)
 
     // Begin advertising
     startAdvertising();
+    pairing_start();
 }
 
 ///
@@ -1006,6 +1055,7 @@ static void on_reset(int reason)
     dropTimed();
     openLines();
     stayAwake(false);
+    pairing_reset();
 
     ESP_LOGE(TAG, "NimBLE host reset; reason=%d", reason);
 }
@@ -1036,6 +1086,11 @@ static void nimble_host_task(void *param)
 ///
 static void initBLE(void)
 {
+    const pairing_calls_t pairing_calls =
+    {
+        .advertise = startAdvertising,
+        .set_led = setLed
+    };
     int rc;
 
     // Configure power management for reduced power consumption
@@ -1069,6 +1124,7 @@ static void initBLE(void)
     // Initialize the NimBLE host configuration
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.reset_cb = on_reset;
+    pairing_init(&pairing_calls);
 
     // Initialize standard GAP and GATT services
     ble_svc_gap_init();
