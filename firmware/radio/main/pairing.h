@@ -84,8 +84,29 @@ int pairing_handleEvent(const struct ble_gap_event *event);
 bool pairing_isTrusted(uint16_t conn_handle);
 
 ///
+/// @fn: pairing_isConnected
+/// @details Tells whether anything is connected, trusted or not.
+///
+/// @param[in] none
+///
+/// @returns bool - true if something is
+///
+bool pairing_isConnected(void);
+
+///
+/// @fn: pairing_hasRoom
+/// @details Tells whether another device may connect.  While pairing, only one
+///          may be connected, so that only one can pair.
+///
+/// @param[in] none
+///
+/// @returns bool - true if one may
+///
+bool pairing_hasRoom(void);
+
+///
 /// @fn: pairing_reset
-/// @details Forgets the connection, as Bluetooth has restarted.
+/// @details Forgets the connections, as Bluetooth has restarted.
 ///
 /// @param[in] none
 ///

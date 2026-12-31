@@ -84,6 +84,14 @@
 #define MAX_WAITING                    (64)                // Timed messages waiting for their moment
 
 //
+// A paddle and a sender of timed messages can be connected at once.  The
+// paddle always wins: the sender is told to stop, and the rest of what it
+// sends is ignored until it answers with EVENT_STOP, or pauses.
+//
+#define TIMED_PAUSE_US                 (3 * 1000 * 1000)   // Longer than a gap between words at the slowest speed
+#define PADDLE_PAUSE_US                (1000 * 1000)       // The paddle is in use for this long after it was touched
+
+//
 // Logging macros - in LOW_POWER_MODE, verbose logs are completely disabled
 //
 #ifdef LOW_POWER_MODE
@@ -166,6 +174,16 @@ typedef struct
 } timed_event_t;
 
 //
+// What closed the key lines
+//
+typedef enum
+{
+    OWNER_NONE = 0,          // They are open
+    OWNER_PADDLE,
+    OWNER_TIMED
+} line_owner_t;
+
+//
 // Opens the key lines if they have been closed for too long
 //
 static esp_timer_handle_t closed_timer = NULL;
@@ -175,7 +193,7 @@ static esp_timer_handle_t closed_timer = NULL;
 // the LED can't be used for anything else.  Protected by line_spinlock, as the
 // lines and the LED are switched from different tasks.
 //
-static bool line_closed = false;
+static line_owner_t line_owner = OWNER_NONE;
 static portMUX_TYPE line_spinlock = portMUX_INITIALIZER_UNLOCKED;
 
 //
@@ -200,11 +218,18 @@ static esp_pm_lock_handle_t awake_lock = NULL;
 static bool is_awake = false;       // The lock is held
 
 //
-// NimBLE connection handle
+// Who is keying.  Used only in the NimBLE host task.
 //
-static uint16_t conn_handle = 0;
-static bool client_connected = false;
+static uint16_t paddle_sender = BLE_HS_CONN_HANDLE_NONE;    // The connection of the last paddle used
+static int64_t paddle_seen = 0;                             // When it was last touched
+static uint16_t timed_sender = BLE_HS_CONN_HANDLE_NONE;     // The connection that sends timed messages
+static int64_t timed_seen = 0;                              // When the last one came
+static bool timed_refused = false;                          // It was told to stop
+
 static uint8_t own_addr_type;
+
+// Characteristic value handle (filled in during registration)
+static uint16_t char_val_handle;
 
 //
 // Timing tracking for precise reconstruction
@@ -247,8 +272,10 @@ static uint64_t last_key_end_time = 0;
 // INTERNAL PROTOTYPES
 // =============================================
 
-static void closeLine(uint8_t paddle_type, uint64_t max_closed_us);
+static void closeLine(line_owner_t owner, uint8_t paddle_type, uint64_t max_closed_us);
 static void openLines(void);
+static line_owner_t lineOwner(void);
+static void openLinesOf(line_owner_t owner);
 static void setLed(bool on);
 static void stayAwake(bool on);
 static void closedTooLong(void *arg);
@@ -256,6 +283,11 @@ static void addTimed(const ble_morse_packet_t *packet);
 static void dropTimed(void);
 static void waitForTimed(void);
 static void keyTimed(void *arg);
+static void tellToStop(uint16_t conn_handle);
+static void stopTimed(void);
+static void takeTimed(uint16_t conn_handle, const ble_morse_packet_t *packet);
+static void takePaddle(uint16_t conn_handle, const ble_morse_packet_t *packet);
+static void senderLost(uint16_t conn_handle);
 static void startAdvertising(void);
 
 // =============================================
@@ -295,17 +327,18 @@ static void stayAwake(bool on)
 /// @details Closes a paddle's key line and the straight-key line, and limits
 ///          how long they can stay closed.
 ///
+/// @param[in] owner - what is closing it
 /// @param[in] paddle_type - PADDLE_DIT or PADDLE_DAH
 /// @param[in] max_closed_us - the limit, in microseconds
 ///
 /// @returns none
 ///
-static void closeLine(uint8_t paddle_type, uint64_t max_closed_us)
+static void closeLine(line_owner_t owner, uint8_t paddle_type, uint64_t max_closed_us)
 {
     esp_err_t       ret = ESP_OK;
 
     portENTER_CRITICAL(&line_spinlock);
-    line_closed = true;
+    line_owner = owner;
     SET_IO(RADIO_KEY_GPIO, RELAY_ACTIVE);
     if (paddle_type == PADDLE_DIT)
     {
@@ -344,7 +377,7 @@ static void closeLine(uint8_t paddle_type, uint64_t max_closed_us)
 static void openLines(void)
 {
     portENTER_CRITICAL(&line_spinlock);
-    line_closed = false;
+    line_owner = OWNER_NONE;
     SET_IO(RADIO_KEY_GPIO, RELAY_ACTIVE ^ 1);
     SET_IO(DIT_GPIO, RELAY_ACTIVE ^ 1);
     SET_IO(DAH_GPIO, RELAY_ACTIVE ^ 1);
@@ -352,6 +385,41 @@ static void openLines(void)
 
     // Not running if the lines were already open, which doesn't matter
     (void)esp_timer_stop(closed_timer);
+}
+
+///
+/// @fn: lineOwner
+/// @details Tells what closed the key lines.
+///
+/// @param[in] none
+///
+/// @returns line_owner_t - what did, or OWNER_NONE if they are open
+///
+static line_owner_t lineOwner(void)
+{
+    line_owner_t    ret = OWNER_NONE;
+
+    portENTER_CRITICAL(&line_spinlock);
+    ret = line_owner;
+    portEXIT_CRITICAL(&line_spinlock);
+
+    return ret;
+}
+
+///
+/// @fn: openLinesOf
+/// @details Opens every key line, unless something else closed them.
+///
+/// @param[in] owner - what may have closed them
+///
+/// @returns none
+///
+static void openLinesOf(line_owner_t owner)
+{
+    if (lineOwner() == owner)
+    {
+        openLines();
+    }
 }
 
 ///
@@ -366,7 +434,7 @@ static void openLines(void)
 static void setLed(bool on)
 {
     portENTER_CRITICAL(&line_spinlock);
-    if (!line_closed)
+    if (line_owner == OWNER_NONE)
     {
         SET_IO(RADIO_KEY_GPIO, on ? RELAY_ACTIVE : (RELAY_ACTIVE ^ 1));
     }
@@ -456,7 +524,7 @@ static void addTimed(const ble_morse_packet_t *packet)
     {
         // Losing one message could lose a release, so give them all up
         dropTimed();
-        openLines();
+        openLinesOf(OWNER_TIMED);
     }
     else
     {
@@ -466,7 +534,7 @@ static void addTimed(const ble_morse_packet_t *packet)
 
 ///
 /// @fn: dropTimed
-/// @details Forgets the timed messages that are waiting.  Call openLines()
+/// @details Forgets the timed messages that are waiting.  Call openLinesOf()
 ///          after it, not before, or one of them could still close a line.
 ///
 /// @param[in] none
@@ -543,15 +611,175 @@ static void keyTimed(void *arg)
                (event.event_type == EVENT_PRESS)
            )
         {
-            closeLine(event.paddle_type, MAX_TIMED_CLOSED_US);
+            closeLine(OWNER_TIMED, event.paddle_type, MAX_TIMED_CLOSED_US);
         }
         else if (ready)
         {
-            openLines();
+            openLinesOf(OWNER_TIMED);
         }
     }
 
     waitForTimed();
+}
+
+// =============================================
+// WHO IS KEYING
+// =============================================
+
+///
+/// @fn: tellToStop
+/// @details Tells a sender of timed messages that the rest of its text won't be
+///          keyed.  Only such senders are told, and they expect it, so it is
+///          sent without their having subscribed to it.
+///
+/// @param[in] conn_handle - the sender's connection
+///
+/// @returns none
+///
+static void tellToStop(uint16_t conn_handle)
+{
+    const uint8_t       notice = EVENT_STOP;
+    struct os_mbuf     *om = ble_hs_mbuf_from_flat(&notice, sizeof(notice));
+
+    // If it can't be told, what it sends is still ignored
+    if (om != NULL)
+    {
+        (void)ble_gatts_notify_custom(conn_handle, char_val_handle, om);
+    }
+}
+
+///
+/// @fn: stopTimed
+/// @details Stops keying timed messages, and refuses the rest of the text.
+///
+/// @param[in] none
+///
+/// @returns none
+///
+static void stopTimed(void)
+{
+    dropTimed();
+    openLinesOf(OWNER_TIMED);
+    if (!timed_refused)
+    {
+        timed_refused = true;
+        tellToStop(timed_sender);
+    }
+}
+
+///
+/// @fn: takeTimed
+/// @details Acts on a timed message, unless its sender has to give way to a
+///          paddle or to another such sender.
+///
+/// @param[in] conn_handle - the sender's connection
+/// @param[in] packet - the message
+///
+/// @returns none
+///
+static void takeTimed(uint16_t conn_handle, const ble_morse_packet_t *packet)
+{
+    int64_t     now = esp_timer_get_time();
+
+    if (packet->event_type == EVENT_STOP)
+    {
+        if (conn_handle == timed_sender)
+        {
+            dropTimed();
+            openLinesOf(OWNER_TIMED);
+            timed_sender = BLE_HS_CONN_HANDLE_NONE;
+            timed_refused = false;
+        }
+    }
+    else if (
+                (timed_sender != BLE_HS_CONN_HANDLE_NONE) &&
+                (timed_sender != conn_handle) &&
+                (now - timed_seen < TIMED_PAUSE_US)
+            )
+    {
+        tellToStop(conn_handle);
+    }
+    else
+    {
+        if (
+               (timed_sender != conn_handle) ||
+               (now - timed_seen >= TIMED_PAUSE_US)
+           )
+        {
+            timed_refused = false;
+        }
+        timed_sender = conn_handle;
+        timed_seen = now;
+
+        if (
+               (lineOwner() == OWNER_PADDLE) ||
+               (now - paddle_seen < PADDLE_PAUSE_US)
+           )
+        {
+            stopTimed();
+        }
+        if (!timed_refused)
+        {
+            addTimed(packet);
+        }
+    }
+}
+
+///
+/// @fn: takePaddle
+/// @details Keys what a paddle does, at once.  A press stops any text that is
+///          being sent.
+///
+/// @param[in] conn_handle - the paddle's connection
+/// @param[in] packet - its message
+///
+/// @returns none
+///
+static void takePaddle(uint16_t conn_handle, const ble_morse_packet_t *packet)
+{
+    paddle_sender = conn_handle;
+    paddle_seen = esp_timer_get_time();
+
+    if (packet->event_type == EVENT_PRESS)
+    {
+        if (
+               (timed_sender != BLE_HS_CONN_HANDLE_NONE) &&
+               (paddle_seen - timed_seen < TIMED_PAUSE_US)
+           )
+        {
+            stopTimed();
+        }
+        closeLine(OWNER_PADDLE, packet->paddle_type, MAX_CLOSED_US);
+    }
+    else
+    {
+        openLinesOf(OWNER_PADDLE);
+    }
+}
+
+///
+/// @fn: senderLost
+/// @details Opens the key lines if the device that closed them has gone, as its
+///          release may have been lost with the link.
+///
+/// @param[in] conn_handle - the connection that has ended
+///
+/// @returns none
+///
+static void senderLost(uint16_t conn_handle)
+{
+    if (conn_handle == timed_sender)
+    {
+        dropTimed();
+        openLinesOf(OWNER_TIMED);
+        timed_sender = BLE_HS_CONN_HANDLE_NONE;
+        timed_refused = false;
+    }
+    if (conn_handle == paddle_sender)
+    {
+        openLinesOf(OWNER_PADDLE);
+        paddle_sender = BLE_HS_CONN_HANDLE_NONE;
+    }
 }
 
 #ifdef LOW_POWER_MODE
@@ -669,12 +897,13 @@ static void initGPIO(void)
 /// @details Processes paddle packet - either keys GPIO directly in BLE callback
 ///          (DIRECT_KEYING) or queues for async processing.
 ///
+/// @param[in] conn_handle - the connection it came over
 /// @param[in] data - pointer to packet data
 /// @param[in] len - length of packet data in bytes
 ///
 /// @returns none
 ///
-static void processPaddlePacket(const uint8_t *data, uint16_t len)
+static void processPaddlePacket(uint16_t conn_handle, const uint8_t *data, uint16_t len)
 {
     if (len != sizeof(ble_morse_packet_t))
     {
@@ -688,15 +917,7 @@ static void processPaddlePacket(const uint8_t *data, uint16_t len)
 
     if (packet->mode == MODE_TIMED)
     {
-        if (packet->event_type == EVENT_STOP)
-        {
-            dropTimed();
-            openLines();
-        }
-        else
-        {
-            addTimed(packet);
-        }
+        takeTimed(conn_handle, packet);
         return;
     }
 
@@ -706,9 +927,9 @@ static void processPaddlePacket(const uint8_t *data, uint16_t len)
     // gpio_hold_dis/en brackets required: GPIO0-GPIO2 are LP GPIO on ESP32-C6
     // and gpio_set_level() is ignored while hold is active.
     //
+    takePaddle(conn_handle, packet);
     if (packet->event_type == EVENT_PRESS)
     {
-        closeLine(packet->paddle_type, MAX_CLOSED_US);
         if (packet->paddle_type == PADDLE_DIT)
         {
             portENTER_CRITICAL(&stats_spinlock);
@@ -721,10 +942,6 @@ static void processPaddlePacket(const uint8_t *data, uint16_t len)
             stats.dahs_received++;
             portEXIT_CRITICAL(&stats_spinlock);
         }
-    }
-    else // EVENT_RELEASE
-    {
-        openLines();
     }
 #else
     // Queue packet for async processing
@@ -752,9 +969,6 @@ static void processPaddlePacket(const uint8_t *data, uint16_t len)
 // NimBLE GATT SERVER
 // =============================================
 
-// Characteristic value handle (filled in during registration)
-static uint16_t char_val_handle;
-
 ///
 /// @fn: gatt_char_access
 /// @details GATT characteristic access callback for write and read operations.
@@ -778,7 +992,7 @@ static int gatt_char_access(uint16_t conn_handle_param, uint16_t attr_handle,
             // CRITICAL: No logging here - must be ultra-fast!
             if (pairing_isTrusted(conn_handle_param))
             {
-                processPaddlePacket(ctxt->om->om_data, ctxt->om->om_len);
+                processPaddlePacket(conn_handle_param, ctxt->om->om_data, ctxt->om->om_len);
             }
             ret = 0;
         break;
@@ -807,7 +1021,7 @@ static const struct ble_gatt_svc_def gatt_svcs[] =
             {
                 .uuid = BLE_UUID16_DECLARE(RADIO_CHAR_UUID16),
                 .access_cb = gatt_char_access,
-                .flags = BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_WRITE_ENC |
+                .flags = BLE_GATT_CHR_F_WRITE_NO_RSP | BLE_GATT_CHR_F_WRITE_ENC | BLE_GATT_CHR_F_NOTIFY |
                          BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC,
                 .val_handle = &char_val_handle,
             },
@@ -852,29 +1066,23 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
             if (event->connect.status == 0)
             {
                 stayAwake(true);
-                ESP_LOGI(TAG, ">>> Advertising STOPPED (client connected)");
-                conn_handle = event->connect.conn_handle;
-                client_connected = true;
                 portENTER_CRITICAL(&stats_spinlock);
                 stats.connections++;
                 portEXIT_CRITICAL(&stats_spinlock);
                 // Connection interval is managed by the paddle side (central),
                 // which adapts it based on detected CW speed. Do not counter-request here.
             }
-            else
-            {
-                startAdvertising();
-            }
+
+            // Connecting ended the advertising, and there may be room for another
+            startAdvertising();
         break;
 
         case BLE_GAP_EVENT_DISCONNECT:
             // First of all: the release may have been lost with the link
-            dropTimed();
-            openLines();
-            stayAwake(false);
+            senderLost(event->disconnect.conn.conn_handle);
+            stayAwake(pairing_isConnected());
 
             ESP_LOGI(TAG, ">>> BLE disconnected; reason=%d (restarting advertising)", event->disconnect.reason);
-            client_connected = false;
             portENTER_CRITICAL(&stats_spinlock);
             stats.disconnections++;
             portEXIT_CRITICAL(&stats_spinlock);
@@ -885,10 +1093,7 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
 
         case BLE_GAP_EVENT_ADV_COMPLETE:
             LOG_VERBOSE(TAG, "Advertising complete; reason=%d", event->adv_complete.reason);
-            // Only restart advertising if not already connected
-            if (!client_connected) {
-                startAdvertising();
-            }
+            startAdvertising();
         break;
 
         case BLE_GAP_EVENT_CONN_UPDATE:
@@ -926,7 +1131,8 @@ static int gap_event_handler(struct ble_gap_event *event, void *arg)
 /// @fn: startAdvertising
 /// @details Configures and starts BLE advertising with device name and service UUID.
 ///          Makes radio side discoverable to paddle side client.  Starts
-///          afresh if it is already advertising.
+///          afresh if it is already advertising, and stops if no other device
+///          may connect.
 ///
 /// @param[in] none
 ///
@@ -941,6 +1147,12 @@ static void startAdvertising(void)
     LOG_VERBOSE(TAG, ">>> startAdvertising() called");
 
     (void)ble_gap_adv_stop();
+    if (!pairing_hasRoom())
+    {
+        ESP_LOGI(TAG, ">>> Advertising STOPPED (no room for another device)");
+        return;
+    }
+
     memset(&fields, 0, sizeof(fields));
     memset(&adv_params, 0, sizeof(adv_params));
 
@@ -1051,9 +1263,12 @@ static void on_sync(void)
 ///
 static void on_reset(int reason)
 {
-    // The link is gone, and there may be no disconnect event
+    // The links are gone, and there may be no disconnect events
     dropTimed();
     openLines();
+    timed_sender = BLE_HS_CONN_HANDLE_NONE;
+    timed_refused = false;
+    paddle_sender = BLE_HS_CONN_HANDLE_NONE;
     stayAwake(false);
     pairing_reset();
 
@@ -1201,7 +1416,7 @@ static void statsTask(void *param)
 
         ESP_LOGI(TAG, "=== Statistics ===");
         ESP_LOGI(TAG, "CPU Frequency: %" PRIu32 " MHz", freq_config.freq_mhz);
-        ESP_LOGI(TAG, "Connected: %s", client_connected ? "YES" : "NO");
+        ESP_LOGI(TAG, "Connected: %s", pairing_isConnected() ? "YES" : "NO");
         ESP_LOGI(TAG, "Connections: %" PRIu32, local_connections);
         ESP_LOGI(TAG, "Disconnections: %" PRIu32, local_disconnections);
         ESP_LOGI(TAG, "Packets: %" PRIu32 " (dropped: %" PRIu32 ")",

@@ -30,6 +30,7 @@
 #define BUSY_TICK_MS                   (50)
 #define PAIRING_ADV_ITVL               (0x00A0)             // 100ms (160 * 0.625ms), so that it is found quickly
 #define MAX_PAIRED                     (CONFIG_BT_NIMBLE_MAX_BONDS)
+#define MAX_LINKS                      (CONFIG_BT_NIMBLE_MAX_CONNECTIONS)
 
 //
 // How the LED flashes.  A count of 0 goes on until something else is shown.
@@ -66,13 +67,18 @@ static bool window_open = false;
 static int64_t window_end = 0;
 
 //
-// The connection
+// The connections.  One that isn't in use has no handle.
 //
-static uint16_t link_handle = BLE_HS_CONN_HANDLE_NONE;
-static int64_t link_since = 0;
-static bool link_known = false;         // The device was paired before it connected
-static bool link_may_pair = false;      // It connected while the window was open
-static bool link_trusted = false;
+typedef struct
+{
+    uint16_t handle;
+    int64_t since;
+    bool known;                         // The device was paired before it connected
+    bool may_pair;                      // It connected while the window was open
+    bool trusted;
+} link_t;
+
+static link_t links[MAX_LINKS];
 
 //
 // The LED
@@ -93,7 +99,10 @@ void ble_store_config_init(void);
 static void showFlash(const flash_t *which);
 static void runFlash(int64_t now);
 static bool isPaired(const ble_addr_t *addr);
-static bool dropLink(void);
+static link_t *findLink(uint16_t conn_handle);
+static void clearLinks(void);
+static bool dropLink(link_t *link);
+static bool dropLinks(void);
 static void openWindow(void);
 static void closeWindow(void);
 static void forgetAll(void);
@@ -193,24 +202,67 @@ static bool isPaired(const ble_addr_t *addr)
 }
 
 ///
-/// @fn: dropLink
-/// @details Ends the connection, if there is one.
+/// @fn: findLink
+/// @details Finds a connection.
+///
+/// @param[in] conn_handle - its handle, or BLE_HS_CONN_HANDLE_NONE for one that
+///                          isn't in use
+///
+/// @returns link_t * - the connection, or NULL if there is none
+///
+static link_t *findLink(uint16_t conn_handle)
+{
+    link_t         *ret = NULL;
+
+    for (int i = 0; i < MAX_LINKS; ++i)
+    {
+        if (
+               (ret == NULL) &&
+               (links[i].handle == conn_handle)
+           )
+        {
+            ret = &links[i];
+        }
+    }
+
+    return ret;
+}
+
+///
+/// @fn: clearLinks
+/// @details Forgets every connection, without ending any.
 ///
 /// @param[in] none
 ///
+/// @returns none
+///
+static void clearLinks(void)
+{
+    for (int i = 0; i < MAX_LINKS; ++i)
+    {
+        links[i] = (link_t){ .handle = BLE_HS_CONN_HANDLE_NONE };
+    }
+}
+
+///
+/// @fn: dropLink
+/// @details Ends a connection.
+///
+/// @param[in] link - the connection.  It may be one that isn't in use
+///
 /// @returns bool - true if a disconnect event will follow
 ///
-static bool dropLink(void)
+static bool dropLink(link_t *link)
 {
     int             rc = BLE_HS_ENOTCONN;
 
-    link_trusted = false;
-    if (link_handle != BLE_HS_CONN_HANDLE_NONE)
+    link->trusted = false;
+    if (link->handle != BLE_HS_CONN_HANDLE_NONE)
     {
-        rc = ble_gap_terminate(link_handle, BLE_ERR_REM_USER_CONN_TERM);
+        rc = ble_gap_terminate(link->handle, BLE_ERR_REM_USER_CONN_TERM);
         if (rc == BLE_HS_ENOTCONN)
         {
-            link_handle = BLE_HS_CONN_HANDLE_NONE;
+            link->handle = BLE_HS_CONN_HANDLE_NONE;
         }
     }
 
@@ -218,9 +270,32 @@ static bool dropLink(void)
 }
 
 ///
+/// @fn: dropLinks
+/// @details Ends every connection.
+///
+/// @param[in] none
+///
+/// @returns bool - true if a disconnect event will follow
+///
+static bool dropLinks(void)
+{
+    bool            ret = false;
+
+    for (int i = 0; i < MAX_LINKS; ++i)
+    {
+        if (dropLink(&links[i]))
+        {
+            ret = true;
+        }
+    }
+
+    return ret;
+}
+
+///
 /// @fn: openWindow
 /// @details Lets a new device pair for a while.  Whatever is connected is
-///          dropped, as the unit takes one connection.
+///          dropped, to make room for it.
 ///
 /// @param[in] none
 ///
@@ -233,7 +308,7 @@ static void openWindow(void)
     window_end = esp_timer_get_time() + WINDOW_US;
     ble_hs_cfg.sm_sec_lvl = 0;
     showFlash(&FLASH_PAIRING);
-    if (!dropLink())
+    if (!dropLinks())
     {
         rest.advertise();
     }
@@ -255,10 +330,7 @@ static void closeWindow(void)
         window_open = false;
         ble_hs_cfg.sm_sec_lvl = 1;          // The host then refuses to pair
         showFlash(NULL);
-        if (link_handle == BLE_HS_CONN_HANDLE_NONE)
-        {
-            rest.advertise();
-        }
+        rest.advertise();
     }
 }
 
@@ -285,9 +357,12 @@ static void forgetAll(void)
     }
 
     // Any device that is still connected is no longer a paired one
-    link_known = false;
-    link_may_pair = false;
-    (void)dropLink();
+    for (int i = 0; i < MAX_LINKS; ++i)
+    {
+        links[i].known = false;
+        links[i].may_pair = false;
+    }
+    (void)dropLinks();
     closeWindow();
     showFlash(&FLASH_FORGOTTEN);
 }
@@ -336,7 +411,7 @@ static void watchButton(int64_t now)
 
 ///
 /// @fn: tick
-/// @details Watches the button, the window and the connection, and runs the
+/// @details Watches the button, the window and the connections, and runs the
 ///          LED.  Then sets itself to be called again.
 ///
 /// @param[in] event - the callout's event (unused)
@@ -359,16 +434,19 @@ static void tick(struct ble_npl_event *event)
     }
 
     // Don't let a device that can't prove itself keep the others out
-    if (
-           (link_handle != BLE_HS_CONN_HANDLE_NONE) &&
-           (!link_trusted) &&
-           (now - link_since >= UNTRUSTED_US)
-       )
+    for (int i = 0; i < MAX_LINKS; ++i)
     {
-        link_since = now;
-        if (!dropLink())
+        if (
+               (links[i].handle != BLE_HS_CONN_HANDLE_NONE) &&
+               (!links[i].trusted) &&
+               (now - links[i].since >= UNTRUSTED_US)
+           )
         {
-            rest.advertise();
+            links[i].since = now;
+            if (!dropLink(&links[i]))
+            {
+                rest.advertise();
+            }
         }
     }
 
@@ -398,11 +476,12 @@ static void tick(struct ble_npl_event *event)
 static void linkEncrypted(uint16_t conn_handle, int status)
 {
     struct ble_gap_conn_desc    desc;
+    link_t                     *link = findLink(conn_handle);
     bool                        ok = false;
 
     ok = (
              (status == 0) &&
-             (conn_handle == link_handle) &&
+             (link != NULL) &&
              (ble_gap_conn_find(conn_handle, &desc) == 0) &&
              (desc.sec_state.encrypted) &&
              (desc.sec_state.bonded)
@@ -410,20 +489,20 @@ static void linkEncrypted(uint16_t conn_handle, int status)
 
     if (
            (ok) &&
-           (link_known) &&
+           (link->known) &&
            (!window_open)
        )
     {
-        link_trusted = true;
+        link->trusted = true;
     }
     else if (
                 (ok) &&
-                (!link_known) &&
-                (link_may_pair)
+                (!link->known) &&
+                (link->may_pair)
             )
     {
         ESP_LOGI(TAG, "Paired with a new device");
-        link_trusted = true;
+        link->trusted = true;
         closeWindow();
         showFlash(&FLASH_PAIRED);
     }
@@ -436,12 +515,15 @@ static void linkEncrypted(uint16_t conn_handle, int status)
         ESP_LOGW(TAG, "Connection refused; status=%d", status);
         if (
                (ok) &&
-               (!link_known)
+               (!link->known)
            )
         {
             (void)ble_store_util_delete_peer(&desc.peer_id_addr);
         }
-        (void)dropLink();
+        if (link != NULL)
+        {
+            (void)dropLink(link);
+        }
     }
 }
 
@@ -470,6 +552,7 @@ void pairing_init(const pairing_calls_t *calls)
     };
 
     rest = *calls;
+    clearLinks();
     gpio_config(&button_conf);
 
     //
@@ -556,27 +639,36 @@ void pairing_setAdvertising(struct ble_gap_adv_params *params, struct ble_hs_adv
 int pairing_handleEvent(const struct ble_gap_event *event)
 {
     struct ble_gap_conn_desc    desc;
+    link_t                     *link = NULL;
     int                         ret = 0;
 
     switch (event->type)
     {
         case BLE_GAP_EVENT_CONNECT:
-            if (event->connect.status == 0)
+            link = findLink(BLE_HS_CONN_HANDLE_NONE);
+            if (
+                   (event->connect.status == 0) &&
+                   (link != NULL)
+               )
             {
-                link_handle = event->connect.conn_handle;
-                link_since = esp_timer_get_time();
-                link_trusted = false;
-                link_may_pair = window_open;
-                link_known = (
-                                 (ble_gap_conn_find(link_handle, &desc) == 0) &&
-                                 (isPaired(&desc.peer_id_addr))
-                             );
+                link->handle = event->connect.conn_handle;
+                link->since = esp_timer_get_time();
+                link->trusted = false;
+                link->may_pair = window_open;
+                link->known = (
+                                  (ble_gap_conn_find(link->handle, &desc) == 0) &&
+                                  (isPaired(&desc.peer_id_addr))
+                              );
             }
         break;
 
         case BLE_GAP_EVENT_DISCONNECT:
-            link_handle = BLE_HS_CONN_HANDLE_NONE;
-            link_trusted = false;
+            link = findLink(event->disconnect.conn.conn_handle);
+            if (link != NULL)
+            {
+                link->handle = BLE_HS_CONN_HANDLE_NONE;
+                link->trusted = false;
+            }
         break;
 
         case BLE_GAP_EVENT_ENC_CHANGE:
@@ -589,14 +681,16 @@ int pairing_handleEvent(const struct ble_gap_event *event)
             // pair again.  It has to be treated as a new one.
             //
             ret = BLE_GAP_REPEAT_PAIRING_IGNORE;
+            link = findLink(event->repeat_pairing.conn_handle);
             if (
                    (window_open) &&
-                   (link_may_pair) &&
+                   (link != NULL) &&
+                   (link->may_pair) &&
                    (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) &&
                    (ble_store_util_delete_peer(&desc.peer_id_addr) == 0)
                )
             {
-                link_known = false;
+                link->known = false;
                 ret = BLE_GAP_REPEAT_PAIRING_RETRY;
             }
         break;
@@ -618,15 +712,60 @@ int pairing_handleEvent(const struct ble_gap_event *event)
 ///
 bool pairing_isTrusted(uint16_t conn_handle)
 {
+    const link_t   *link = findLink(conn_handle);
+
     return (
-               (link_trusted) &&
-               (conn_handle == link_handle)
+               (link != NULL) &&
+               (link->trusted)
+           );
+}
+
+///
+/// @fn: pairing_isConnected
+/// @details Tells whether anything is connected, trusted or not.
+///
+/// @param[in] none
+///
+/// @returns bool - true if something is
+///
+bool pairing_isConnected(void)
+{
+    bool            ret = false;
+
+    for (int i = 0; i < MAX_LINKS; ++i)
+    {
+        if (links[i].handle != BLE_HS_CONN_HANDLE_NONE)
+        {
+            ret = true;
+        }
+    }
+
+    return ret;
+}
+
+///
+/// @fn: pairing_hasRoom
+/// @details Tells whether another device may connect.  While pairing, only one
+///          may be connected, so that only one can pair.
+///
+/// @param[in] none
+///
+/// @returns bool - true if one may
+///
+bool pairing_hasRoom(void)
+{
+    return (
+               (findLink(BLE_HS_CONN_HANDLE_NONE) != NULL) &&
+               (
+                   (!window_open) ||
+                   (!pairing_isConnected())
+               )
            );
 }
 
 ///
 /// @fn: pairing_reset
-/// @details Forgets the connection, as Bluetooth has restarted.
+/// @details Forgets the connections, as Bluetooth has restarted.
 ///
 /// @param[in] none
 ///
@@ -634,6 +773,5 @@ bool pairing_isTrusted(uint16_t conn_handle)
 ///
 void pairing_reset(void)
 {
-    link_handle = BLE_HS_CONN_HANDLE_NONE;
-    link_trusted = false;
+    clearLinks();
 }

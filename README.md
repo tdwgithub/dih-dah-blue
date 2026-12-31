@@ -21,7 +21,7 @@ Both boards are built around the Seeed Studio XIAO ESP32-C6. The module provides
 
 **Paddle side:** The ULP core debounces the paddle inputs, places time-stamped events on a queue shared with the HP core, then wakes the HP core. The HP core re-establishes the BLE link if needed and sends each queued event to the radio side. While the link is idle, the HP core steps down from light sleep to deep sleep. A paddle tap wakes everything back up, and the LED blinks three times quickly once the link is up.
 
-**Radio side:** Accepts the connection, receives paddle events and drives the relay outputs to match. For safety, it opens all the outputs if the link is lost, which it notices within about 2 seconds, and never keeps them closed for more than 10 seconds at a time. It stays awake while something is connected, and sleeps between advertisements otherwise.
+**Radio side:** Accepts the connection, receives paddle events and drives the relay outputs to match. Two devices can be connected at once, such as a paddle and a controller that sends Morse by itself; touching the paddle stops what the controller is sending. For safety, it opens the outputs if the link to the device that closed them is lost, which it notices within about 2 seconds, and never keeps them closed for more than 10 seconds at a time. It stays awake while something is connected, and sleeps between advertisements otherwise.
 
 ## Pairing
 
