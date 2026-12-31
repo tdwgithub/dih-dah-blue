@@ -8,6 +8,18 @@ This repository holds the firmware, KiCad schematics and PCB layouts, and the 3D
 
 ![Enclosure and lid](docs/images/enclosure.jpg)
 
+## Versions
+
+| Version | What it is |
+|---|---|
+| [v1.0](https://github.com/tdwgithub/dih-dah-blue/releases/tag/v1.0) | The original, exactly as published with the article |
+| [v1.1](https://github.com/tdwgithub/dih-dah-blue/releases/tag/v1.1) | The original with a safety fix. Use this one to follow the article |
+| [v2.0](https://github.com/tdwgithub/dih-dah-blue/releases/tag/v2.0) | Adds pairing, and a second device sharing the radio side with the paddle |
+
+Each has ready-to-flash firmware, and its source is under the tag of the same name. The paddle side and the radio side must both be version 1 or both be version 2. The hardware is the same for all of them.
+
+This page describes version 2.
+
 ## How it works
 
 Both boards are built around the Seeed Studio XIAO ESP32-C6. The module provides a RISC-V high-power (HP) core and an ultra-low-power (ULP/LP) core, a built-in LiPo charger and a USB-C port for power and programming.
